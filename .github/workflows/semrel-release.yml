@@ -13,6 +13,8 @@ on:
 permissions:
   contents: write
   actions: write
+  pull-requests: write
+  issues: write
 
 concurrency:
   group: ${{ github.workflow }}
