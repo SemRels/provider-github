@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	plugin "github.com/SemRels/provider-github/internal/plugin"
+	"github.com/SemRels/semrel-api/pullrequest"
 )
 
 func TestRunSuccess(t *testing.T) {
@@ -213,5 +214,44 @@ func TestRunUploadAssetsError(t *testing.T) {
 func envMap(values map[string]string) func(string) string {
 	return func(key string) string {
 		return values[key]
+	}
+}
+
+func TestRunPullRequestOperationPrintsResultLine(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+	releaseCalled := false
+	code := run(context.Background(), envMap(map[string]string{
+		"GITHUB_REPOSITORY": "owner/repo",
+		"SEMREL_DRY_RUN":    "true",
+		"SEMREL_OPERATION":  "upsert-pull-request",
+		"SEMREL_PR_HEAD":    "semrel/release-main",
+		"SEMREL_PR_BASE":    "main",
+		"SEMREL_PR_TITLE":   "chore(release): v1.4.0",
+	}), &stdout, &stderr, func(context.Context, plugin.Config) (*plugin.Release, error) {
+		releaseCalled = true
+		return nil, nil
+	}, func(context.Context, plugin.Config, *plugin.Release) error { return nil })
+	if code != 0 || releaseCalled {
+		t.Fatalf("code=%d releaseCalled=%v stderr=%q", code, releaseCalled, stderr.String())
+	}
+	res, err := pullrequest.ParseResult(stdout.String())
+	if err != nil || res.Action != pullrequest.ActionCreated {
+		t.Fatalf("result=%+v err=%v stdout=%q", res, err, stdout.String())
+	}
+}
+
+func TestRunPullRequestOperationInvalidRequest(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), envMap(map[string]string{
+		"GITHUB_REPOSITORY": "owner/repo",
+		"SEMREL_OPERATION":  "close-pull-request",
+		"SEMREL_PR_BASE":    "main",
+	}), &stdout, &stderr, nil, nil)
+	if code != 1 || !strings.Contains(stderr.String(), "SEMREL_PR_HEAD") || stdout.Len() != 0 {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }

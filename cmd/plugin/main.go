@@ -14,9 +14,13 @@ import (
 	"time"
 
 	plugin "github.com/SemRels/provider-github/internal/plugin"
+	"github.com/SemRels/semrel-api/pullrequest"
 )
 
 const pluginSchemaVersion = 1
+
+// runPullRequest is replaced in tests.
+var runPullRequest = plugin.RunPullRequestOperation
 
 func run(
 	ctx context.Context,
@@ -27,6 +31,9 @@ func run(
 	uploadAssets func(context.Context, plugin.Config, *plugin.Release) error,
 ) int {
 	_, _ = fmt.Fprintf(stderr, "plugin_schema_version=%d\n", pluginSchemaVersion)
+	if prCfg, ok, err := plugin.PullRequestConfigFromEnv(getenv); ok {
+		return runPullRequestOperation(ctx, prCfg, err, stdout, stderr)
+	}
 	cfg, err := plugin.ConfigFromEnv(getenv)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "provider-github:", err)
@@ -64,6 +71,28 @@ func run(
 		return 1
 	}
 	_, _ = fmt.Fprintf(stdout, "provider-github: created %s for %s/%s (id=%d) %s\n", cfg.TagName, cfg.Owner, cfg.Repo, release.ID, release.URL)
+	return 0
+}
+
+// runPullRequestOperation handles SEMREL_OPERATION (release-PR mode) and
+// prints the semrel_pull_request= result line core parses.
+func runPullRequestOperation(ctx context.Context, cfg plugin.PullRequestConfig, cfgErr error, stdout, stderr io.Writer) int {
+	if cfgErr != nil {
+		_, _ = fmt.Fprintln(stderr, "provider-github:", cfgErr)
+		return 1
+	}
+	res, err := runPullRequest(ctx, cfg)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, "provider-github:", err)
+		return 1
+	}
+	prefix := ""
+	if cfg.DryRun {
+		prefix = "[dry-run] would have "
+	}
+	_, _ = fmt.Fprintf(stderr, "provider-github: %s%s pull request %s -> %s in %s/%s %s\n",
+		prefix, res.Action, cfg.Request.Head, cfg.Request.Base, cfg.Owner, cfg.Repo, res.URL)
+	_, _ = fmt.Fprintln(stdout, pullrequest.FormatResult(res))
 	return 0
 }
 

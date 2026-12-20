@@ -70,6 +70,19 @@ func New(httpClient *http.Client) Creator {
 
 // ConfigFromEnv builds release configuration from SemRel and plugin environment variables.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
+	cfg, err := baseConfigFromEnv(getenv)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := validateConfig(cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// baseConfigFromEnv parses the environment without validating
+// release-specific fields, so pull-request operations can reuse it.
+func baseConfigFromEnv(getenv func(string) string) (Config, error) {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
@@ -151,10 +164,6 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 				return Config{}, fmt.Errorf("parse SEMREL_COMMIT_HASHES: %w", err)
 			}
 		}
-	}
-
-	if err := validateConfig(cfg); err != nil {
-		return Config{}, err
 	}
 	return cfg, nil
 }
