@@ -50,6 +50,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SEMREL_PLUGIN_DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
+          SEMREL_PLUGIN_REPOSITORY: https://github.com/${{ github.repository }}
 
       - name: Push tag to GitHub
         if: steps.semrel.outputs.released == 'true'
