@@ -7,7 +7,7 @@
 cosign = "3.1.7"
 go = "1.27.5"
 node = "26"
-prek = "0.6.1"
+prek = "0.6.2"
 task = "3.55.0"
 
 "github:SemRels/semrel" = "0.31.2"
