@@ -53,6 +53,7 @@ jobs:
         id: repo
         run: |
           echo "lower=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
 
       - name: Extract Docker metadata
         id: meta
@@ -62,7 +63,7 @@ jobs:
           images: ghcr.io/${{ steps.repo.outputs.lower }}
           labels: |
             org.opencontainers.image.licenses=Apache-2.0
-            org.opencontainers.image.title=semrel-plugin-provider-github
+            org.opencontainers.image.title=semrel-plugin-${{ steps.repo.outputs.name }}
             org.opencontainers.image.url=https://semrel.io
             org.opencontainers.image.vendor=SemRels
             org.opencontainers.image.version=${{ steps.version.outputs.version_short }}
