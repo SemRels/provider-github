@@ -25,6 +25,7 @@ Files: Taskfile.yml
  .gitignore.template
  .pre-commit-config.yaml
  .github/renovate.json
+ .semrel.yaml
  .github/**/*.yml
  .github/**/*.yaml
  .github/**/*.json
@@ -48,5 +49,5 @@ License: Apache-2.0
 
 # JSON Schema files
 Files: schema/*.json
-Copyright: The semrel Authors
+Copyright: 2026 The semrel Authors
 License: Apache-2.0
