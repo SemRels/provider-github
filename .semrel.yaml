@@ -54,7 +54,6 @@ plugins:
   - uses: "@semrel/hook-discord"
     phase: release
     args:
-      repository: "https://github.com/SemRels/provider-github"
       first_time_contributors: "true"
       release_mvp: "true"
       max_retries: "3"
