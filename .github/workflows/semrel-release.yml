@@ -11,10 +11,7 @@ on:
     - cron: "17 3 * * *"
 
 permissions:
-  contents: write
-  actions: write
-  pull-requests: write
-  issues: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}
@@ -24,6 +21,12 @@ jobs:
   release:
     name: Run Semrel
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: write
+      issues: write
 
     outputs:
       released: ${{ steps.semrel.outputs.released }}

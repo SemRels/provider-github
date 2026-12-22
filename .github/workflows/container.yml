@@ -17,9 +17,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
-  attestations: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -29,9 +26,6 @@ jobs:
   scan:
     name: Build and Scan Container (${{ matrix.platform }})
     runs-on: ubuntu-latest
-
-    permissions:
-      contents: read
 
     strategy:
       fail-fast: false
@@ -158,6 +152,12 @@ jobs:
     needs: scan
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Check out repository
