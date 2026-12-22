@@ -113,7 +113,7 @@ tasks:
     silent: true
     vars:
       PLUGIN_OWNER: SemRels
-      PLUGIN_REPO: SemRels/provider-github
+      PLUGIN_REPO: provider-github
       PLUGIN_TAG:
         sh: if [ -n "{{ .PLUGIN_TAG }}" ]; then echo "{{ .PLUGIN_TAG }}"; else git describe --tags --abbrev=0; fi
     env:
