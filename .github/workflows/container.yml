@@ -26,8 +26,137 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  scan:
+    name: Build and Scan Container (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set version metadata
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            ver="${GITHUB_REF_NAME}"
+          else
+            ver="${{ github.event.inputs.version || 'dev' }}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Set platform name
+        id: platform
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          echo "name=${PLATFORM//\//-}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build image locally
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: local/scan:${{ steps.platform.outputs.name }}
+          cache-from: type=gha,scope=${{ steps.platform.outputs.name }}
+          cache-to: type=gha,scope=${{ steps.platform.outputs.name }},mode=max
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: local/scan:${{ steps.platform.outputs.name }}
+          format: json
+          output: trivy-report.json
+          exit-code: '0'
+          ignore-unfixed: true
+          scanners: vuln
+          severity: CRITICAL,HIGH
+
+      - name: Add Trivy report to the job summary
+        if: always()
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          report=trivy-report.json
+          {
+            echo "## Trivy scan for ${PLATFORM}"
+            echo
+            if [ ! -s "${report}" ]; then
+              echo "> :warning: The scan did not produce a report."
+            else
+              total=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "${report}")
+              critical=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' "${report}")
+              high=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' "${report}")
+              if [ "${total}" -eq 0 ]; then
+                echo ":white_check_mark: No fixable critical or high vulnerabilities found."
+              else
+                echo ":x: **${total}** fixable vulnerabilities found (${critical} critical, ${high} high)."
+                echo
+                echo "| Severity | Vulnerability | Package | Installed | Fixed | Title |"
+                echo "| --- | --- | --- | --- | --- | --- |"
+                jq -r '
+                  [.Results[]? | .Vulnerabilities[]?]
+                  | sort_by([(if .Severity == "CRITICAL" then 0 else 1 end), .PkgName])
+                  | .[:100][]
+                  | "| \(.Severity) | \(if .PrimaryURL then "[\(.VulnerabilityID)](\(.PrimaryURL))" else .VulnerabilityID end) | `\(.PkgName)` | `\(.InstalledVersion)` | `\(.FixedVersion // "-")` | \((.Title // "") | gsub("[\\r\\n|]+"; " ") | .[:120]) |"
+                ' "${report}"
+                if [ "${total}" -gt 100 ]; then
+                  echo
+                  echo "Only the first 100 of ${total} findings are listed, see the uploaded report for all of them."
+                fi
+              fi
+              echo
+              echo "_Only critical and high vulnerabilities with an available fix are reported._"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report-${{ steps.platform.outputs.name }}
+          path: trivy-report.json
+          if-no-files-found: ignore
+          retention-days: 5
+
+      - name: Fail on vulnerabilities
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          total=$(jq '[.Results[]?.Vulnerabilities[]?] | length' trivy-report.json)
+          if [ "${total}" -gt 0 ]; then
+            echo "::error::Trivy found ${total} fixable critical or high vulnerabilities in the ${PLATFORM} image, nothing gets published."
+            exit 1
+          fi
+
   container:
     name: Build and Release Containers
+    needs: scan
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
 
     steps:
@@ -95,33 +224,23 @@ jobs:
           builder: ${{ steps.buildx.outputs.name }}
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           labels: ${{ steps.meta.outputs.labels }}
           tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha,scope=linux-amd64
+            type=gha,scope=linux-arm64
           provenance: true
           sbom: true
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
 
       - name: Sign images with cosign
-        if: github.event_name != 'pull_request'
         env:
           COSIGN_EXPERIMENTAL: "1"
         run: |
           echo "${{ steps.meta.outputs.tags }}" | while read -r TAG; do
             cosign sign --yes ghcr.io/${{ steps.repo.outputs.lower }}@${{ steps.build.outputs.digest }}
           done
-
-      - name: Run Trivy vulnerability scanner
-        if: github.event_name != 'pull_request'
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ghcr.io/${{ steps.repo.outputs.lower }}:${{ steps.version.outputs.version_short }}
-          format: table
-          exit-code: '1'
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
 
 ...
