@@ -52,7 +52,9 @@ rulesets:
           required_status_checks:
             - context: "Build, test, lint, and scan"
               integration_id: 15368
-            - context: "Build and Release Containers"
+            - context: "Build and Scan Container (linux/amd64)"
+              integration_id: 15368
+            - context: "Build and Scan Container (linux/arm64)"
               integration_id: 15368
     bypass_actors:
       - actor_id: 1
