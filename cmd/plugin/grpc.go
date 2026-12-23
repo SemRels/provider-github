@@ -20,75 +20,53 @@ import (
 	"github.com/SemRels/semrel-api/sdk"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
-// providerServer serves ProviderPlugin over gRPC by running the same logic as
-// the legacy env protocol with an environment built from the ReleaseContext.
-// GetLastRelease, GetCommitsSince and UploadAsset are not supported by the
-// legacy logic and answer codes.Unimplemented via the embedded server.
+// providerServer serves ProviderPlugin over gRPC. GetLastRelease,
+// GetCommitsSince and UploadAsset are not supported and answer
+// codes.Unimplemented via the embedded server.
 type providerServer struct {
 	semrelv1.UnimplementedProviderPluginServer
 
-	// fallback resolves keys missing from the ReleaseContext env map
-	// (e.g. GITHUB_TOKEN). Defaults to os.Getenv.
-	fallback      func(string) string
+	// getenv builds the settings lookup for a request; defaults to sdk.Getenv.
+	getenv        func(*semrelv1.ReleaseContext) func(string) string
 	stderr        io.Writer
 	createRelease func(context.Context, plugin.Config) (*plugin.Release, error)
 	uploadAssets  func(context.Context, plugin.Config, *plugin.Release) error
+	runPR         func(context.Context, plugin.PullRequestConfig) (pullrequest.Result, error)
 }
 
 func newProviderServer() *providerServer {
 	return &providerServer{
-		fallback:      os.Getenv,
+		getenv:        sdk.Getenv,
 		stderr:        os.Stderr,
 		createRelease: plugin.CreateRelease,
 		uploadAssets:  plugin.UploadReleaseAssets,
+		runPR:         plugin.RunPullRequestOperation,
 	}
 }
 
-type runResult struct {
-	code   int
-	stdout string
-	stderr string
+func (s *providerServer) lookup(rc *semrelv1.ReleaseContext) func(string) string {
+	getenv := s.getenv
+	if getenv == nil {
+		getenv = sdk.Getenv
+	}
+	return plugin.GetenvWithGitFallback(getenv(rc))
 }
 
-// execute runs the legacy run() with env layered over the fallback lookup.
-// Stdout is captured (nothing but the handshake may reach the real stdout in
-// gRPC mode); stderr is forwarded and captured for error messages.
-func (s *providerServer) execute(
-	ctx context.Context,
-	env map[string]string,
-	createRelease func(context.Context, plugin.Config) (*plugin.Release, error),
-) runResult {
-	fallback := s.fallback
-	if fallback == nil {
-		fallback = os.Getenv
+func (s *providerServer) stderrWriter() io.Writer {
+	if s.stderr == nil {
+		return os.Stderr
 	}
-	getenv := func(key string) string {
-		if v, ok := env[key]; ok {
-			return v
-		}
-		return fallback(key)
-	}
-	stderrDst := s.stderr
-	if stderrDst == nil {
-		stderrDst = os.Stderr
-	}
-	var stdout, stderr bytes.Buffer
-	ctx, cancel := context.WithTimeout(ctx, runTimeout)
-	defer cancel()
-	code := run(ctx, plugin.GetenvWithGitFallback(getenv), &stdout, io.MultiWriter(stderrDst, &stderr), createRelease, s.uploadAssets)
-	return runResult{code: code, stdout: stdout.String(), stderr: stderr.String()}
+	return s.stderr
 }
 
 func (s *providerServer) CreateRelease(ctx context.Context, req *semrelv1.CreateReleaseRequest) (*semrelv1.CreateReleaseResponse, error) {
-	env := sdk.EnvFromContext(req.GetCtx())
+	rc := req.GetCtx()
 	if req.GetChangelog() != "" {
-		env[sdk.EnvChangelog] = req.GetChangelog()
+		rc = withChangelog(rc, req.GetChangelog())
 	}
-	// A stray SEMREL_OPERATION in the process environment must not turn a
-	// release into a pull-request operation.
-	env[pullrequest.EnvOperation] = ""
 
 	var release *plugin.Release
 	create := func(ctx context.Context, cfg plugin.Config) (*plugin.Release, error) {
@@ -97,13 +75,16 @@ func (s *providerServer) CreateRelease(ctx context.Context, req *semrelv1.Create
 		return r, err
 	}
 
-	res := s.execute(ctx, env, create)
-	// CreateReleaseResponse has no error_message field, so a non-zero exit
-	// is reported as an RPC error.
-	if res.code != 0 {
-		return nil, status.Error(codes.Unknown, errorMessage(res))
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(ctx, runTimeout)
+	defer cancel()
+	code := run(ctx, s.lookup(rc), &stdout, io.MultiWriter(s.stderrWriter(), &stderr), create, s.uploadAssets)
+	// CreateReleaseResponse has no error_message field, so a failure is
+	// reported as an RPC error.
+	if code != 0 {
+		return nil, status.Error(codes.Unknown, errorMessage(stderr.String(), code))
 	}
-	resp := &semrelv1.CreateReleaseResponse{Report: &semrelv1.ExecutionReport{Output: res.stdout}}
+	resp := &semrelv1.CreateReleaseResponse{Report: &semrelv1.ExecutionReport{Output: stdout.String()}}
 	if release != nil {
 		resp.ReleaseUrl = release.URL
 		if release.ID != 0 {
@@ -114,89 +95,68 @@ func (s *providerServer) CreateRelease(ctx context.Context, req *semrelv1.Create
 }
 
 func (s *providerServer) UpsertPullRequest(ctx context.Context, req *semrelv1.UpsertPullRequestRequest) (*semrelv1.UpsertPullRequestResponse, error) {
-	pr, action, err := s.pullRequestOperation(ctx, req.GetCtx(), pullrequest.Request{
-		Operation: pullrequest.OperationUpsert,
-		Head:      req.GetHeadBranch(),
-		Base:      req.GetBaseBranch(),
-		Title:     req.GetTitle(),
-		Body:      req.GetBody(),
-		Labels:    req.GetLabels(),
-		Draft:     req.GetDraft(),
-		Version:   req.GetVersion(),
-	})
+	prReq, err := pullrequest.RequestFromUpsert(req)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%s: %v", pluginName, err)
+	}
+	res, err := s.pullRequestOperation(ctx, req.GetCtx(), prReq)
 	if err != nil {
 		return nil, err
 	}
-	return &semrelv1.UpsertPullRequestResponse{PullRequest: pr, Action: action}, nil
+	return pullrequest.UpsertResponse(prReq, res), nil
 }
 
 func (s *providerServer) ClosePullRequest(ctx context.Context, req *semrelv1.ClosePullRequestRequest) (*semrelv1.ClosePullRequestResponse, error) {
-	pr, action, err := s.pullRequestOperation(ctx, req.GetCtx(), pullrequest.Request{
-		Operation: pullrequest.OperationClose,
-		Head:      req.GetHeadBranch(),
-		Base:      req.GetBaseBranch(),
-		Comment:   req.GetComment(),
-	})
+	prReq, err := pullrequest.RequestFromClose(req)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%s: %v", pluginName, err)
+	}
+	res, err := s.pullRequestOperation(ctx, req.GetCtx(), prReq)
 	if err != nil {
 		return nil, err
 	}
-	return &semrelv1.ClosePullRequestResponse{PullRequest: pr, Action: action}, nil
+	return pullrequest.CloseResponse(prReq, res), nil
 }
 
-func (s *providerServer) pullRequestOperation(
-	ctx context.Context,
-	rc *semrelv1.ReleaseContext,
-	prReq pullrequest.Request,
-) (*semrelv1.PullRequest, semrelv1.PullRequestAction, error) {
-	env := sdk.EnvFromContext(rc)
-	// Set every request key explicitly so nothing leaks in from the process env.
-	env[pullrequest.EnvComment] = ""
-	for _, kv := range prReq.Environ() {
-		k, v, _ := strings.Cut(kv, "=")
-		env[k] = v
-	}
-	res := s.execute(ctx, env, s.createRelease)
-	if res.code != 0 {
-		return nil, semrelv1.PullRequestAction_PULL_REQUEST_ACTION_UNSPECIFIED, status.Error(codes.Unknown, errorMessage(res))
-	}
-	result, err := pullrequest.ParseResult(res.stdout)
+func (s *providerServer) pullRequestOperation(ctx context.Context, rc *semrelv1.ReleaseContext, req pullrequest.Request) (pullrequest.Result, error) {
+	cfg, err := plugin.PullRequestConfigFromEnv(s.lookup(rc), req)
 	if err != nil {
-		return nil, semrelv1.PullRequestAction_PULL_REQUEST_ACTION_UNSPECIFIED, status.Errorf(codes.Internal, "provider-github: %v", err)
+		return pullrequest.Result{}, status.Errorf(codes.FailedPrecondition, "%s: %v", pluginName, err)
 	}
-	pr := &semrelv1.PullRequest{
-		Number:     result.Number,
-		Url:        result.URL,
-		HeadBranch: prReq.Head,
-		BaseBranch: prReq.Base,
-		Title:      prReq.Title,
-		State:      result.State,
-		Draft:      prReq.Draft,
+	runPR := s.runPR
+	if runPR == nil {
+		runPR = plugin.RunPullRequestOperation
 	}
-	return pr, pullRequestAction(result.Action), nil
+	ctx, cancel := context.WithTimeout(ctx, runTimeout)
+	defer cancel()
+	res, err := runPR(ctx, cfg)
+	if err != nil {
+		return pullrequest.Result{}, status.Errorf(codes.Unknown, "%s: %v", pluginName, err)
+	}
+	prefix := ""
+	if cfg.DryRun {
+		prefix = "[dry-run] would have "
+	}
+	_, _ = fmt.Fprintf(s.stderrWriter(), "%s: %s%s pull request %s -> %s in %s/%s %s\n",
+		pluginName, prefix, res.Action, req.Head, req.Base, cfg.Owner, cfg.Repo, res.URL)
+	return res, nil
 }
 
-func pullRequestAction(a pullrequest.Action) semrelv1.PullRequestAction {
-	switch a {
-	case pullrequest.ActionCreated:
-		return semrelv1.PullRequestAction_PULL_REQUEST_ACTION_CREATED
-	case pullrequest.ActionUpdated:
-		return semrelv1.PullRequestAction_PULL_REQUEST_ACTION_UPDATED
-	case pullrequest.ActionUnchanged:
-		return semrelv1.PullRequestAction_PULL_REQUEST_ACTION_UNCHANGED
-	case pullrequest.ActionClosed:
-		return semrelv1.PullRequestAction_PULL_REQUEST_ACTION_CLOSED
-	case pullrequest.ActionNone:
-		return semrelv1.PullRequestAction_PULL_REQUEST_ACTION_NONE
-	default:
-		return semrelv1.PullRequestAction_PULL_REQUEST_ACTION_UNSPECIFIED
+// withChangelog returns a copy of rc whose changelog is the CreateRelease
+// request's changelog.
+func withChangelog(rc *semrelv1.ReleaseContext, changelog string) *semrelv1.ReleaseContext {
+	clone := &semrelv1.ReleaseContext{}
+	if rc != nil {
+		clone = proto.Clone(rc).(*semrelv1.ReleaseContext)
 	}
+	clone.Changelog = changelog
+	return clone
 }
 
-// errorMessage turns the stderr of a failed run into an error_message, the
-// gRPC equivalent of a non-zero exit code.
-func errorMessage(res runResult) string {
+// errorMessage turns the stderr of a failed run into the RPC error message.
+func errorMessage(stderr string, code int) string {
 	var lines []string
-	for _, line := range strings.Split(res.stderr, "\n") {
+	for _, line := range strings.Split(stderr, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "plugin_schema_version=") {
 			continue
@@ -204,7 +164,7 @@ func errorMessage(res runResult) string {
 		lines = append(lines, line)
 	}
 	if len(lines) == 0 {
-		return fmt.Sprintf("provider-github: exited with code %d", res.code)
+		return fmt.Sprintf("%s: failed with code %d", pluginName, code)
 	}
 	return strings.Join(lines, "\n")
 }

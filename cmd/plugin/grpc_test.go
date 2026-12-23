@@ -17,12 +17,15 @@ import (
 
 	plugin "github.com/SemRels/provider-github/internal/plugin"
 	semrelv1 "github.com/SemRels/semrel-api/api/gen/v1"
+	"github.com/SemRels/semrel-api/pullrequest"
+	"github.com/SemRels/semrel-api/sdk"
 	"github.com/SemRels/semrel-api/sdk/sdktest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// fakeGitHub records release creations and answers like the GitHub API.
+// fakeGitHub records release and pull-request calls and answers like the
+// GitHub API.
 type fakeGitHub struct {
 	*httptest.Server
 	mu     sync.Mutex
@@ -71,27 +74,35 @@ func releaseRequest(baseURL string, dryRun bool) *semrelv1.CreateReleaseRequest 
 			Version:   "1.2.3",
 			TagPrefix: "v",
 			DryRun:    dryRun,
+			Changelog: "stale changelog from the context",
 			Config:    map[string]string{"base_url": baseURL, "comment_on_prs": "false"},
 		},
 		Changelog: "## 1.2.3\n- notes",
 	}
 }
 
+// testServer returns a providerServer whose non-release-context settings
+// (e.g. GITHUB_TOKEN) come from env instead of the process environment.
+func testServer(env map[string]string) *providerServer {
+	srv := newProviderServer()
+	srv.stderr = io.Discard
+	srv.getenv = func(rc *semrelv1.ReleaseContext) func(string) string {
+		base := sdk.Getenv(rc)
+		return func(key string) string {
+			if v, ok := env[key]; ok {
+				return v
+			}
+			return base(key)
+		}
+	}
+	return srv
+}
+
 func TestProviderServerCreateRelease(t *testing.T) {
 	t.Parallel()
 
 	gh := newFakeGitHub(t)
-	srv := &providerServer{
-		fallback: envMap(map[string]string{
-			"GITHUB_TOKEN":      "token",
-			"GITHUB_REPOSITORY": "owner/repo",
-			"SEMREL_CHANGELOG":  "stale changelog from the process env",
-			"SEMREL_OPERATION":  "upsert-pull-request",
-		}),
-		stderr:        io.Discard,
-		createRelease: plugin.CreateRelease,
-		uploadAssets:  plugin.UploadReleaseAssets,
-	}
+	srv := testServer(map[string]string{"GITHUB_TOKEN": "token", "GITHUB_REPOSITORY": "owner/repo"})
 	resp, err := srv.CreateRelease(context.Background(), releaseRequest(gh.URL, false))
 	if err != nil {
 		t.Fatalf("CreateRelease: %v", err)
@@ -107,7 +118,7 @@ func TestProviderServerCreateRelease(t *testing.T) {
 		t.Fatalf("requests = %+v", bodies)
 	}
 	if auth[0] != "Bearer token" {
-		t.Fatalf("Authorization = %q, want token from the fallback env", auth[0])
+		t.Fatalf("Authorization = %q", auth[0])
 	}
 }
 
@@ -115,14 +126,10 @@ func TestProviderServerCreateReleaseDryRun(t *testing.T) {
 	t.Parallel()
 
 	gh := newFakeGitHub(t)
-	srv := &providerServer{
-		fallback:      envMap(map[string]string{"GITHUB_REPOSITORY": "owner/repo"}),
-		stderr:        io.Discard,
-		createRelease: plugin.CreateRelease,
-		uploadAssets: func(context.Context, plugin.Config, *plugin.Release) error {
-			t.Fatal("uploadAssets should not be called during dry-run")
-			return nil
-		},
+	srv := testServer(map[string]string{"GITHUB_TOKEN": "", "GITHUB_REPOSITORY": "owner/repo"})
+	srv.uploadAssets = func(context.Context, plugin.Config, *plugin.Release) error {
+		t.Error("uploadAssets should not be called during dry-run")
+		return nil
 	}
 	resp, err := srv.CreateRelease(context.Background(), releaseRequest(gh.URL, true))
 	if err != nil {
@@ -142,13 +149,10 @@ func TestProviderServerCreateReleaseDryRun(t *testing.T) {
 func TestProviderServerCreateReleaseFailure(t *testing.T) {
 	t.Parallel()
 
-	srv := &providerServer{
-		fallback: envMap(map[string]string{"GITHUB_REPOSITORY": "owner/repo"}),
-		stderr:   io.Discard,
-		createRelease: func(context.Context, plugin.Config) (*plugin.Release, error) {
-			t.Fatal("createRelease should not be called")
-			return nil, nil
-		},
+	srv := testServer(map[string]string{"GITHUB_TOKEN": "", "SEMREL_PLUGIN_TOKEN": "", "GITHUB_REPOSITORY": "owner/repo"})
+	srv.createRelease = func(context.Context, plugin.Config) (*plugin.Release, error) {
+		t.Error("createRelease should not be called")
+		return nil, nil
 	}
 	_, err := srv.CreateRelease(context.Background(), releaseRequest("http://127.0.0.1:1", false))
 	if status.Code(err) != codes.Unknown || status.Convert(err).Message() != "provider-github: SEMREL_PLUGIN_TOKEN or GITHUB_TOKEN is required" {
@@ -156,11 +160,60 @@ func TestProviderServerCreateReleaseFailure(t *testing.T) {
 	}
 }
 
+func TestProviderServerPullRequests(t *testing.T) {
+	t.Parallel()
+
+	gh := newFakeGitHub(t)
+	srv := testServer(map[string]string{"GITHUB_TOKEN": "token", "GITHUB_REPOSITORY": "owner/repo"})
+	rc := &semrelv1.ReleaseContext{Config: map[string]string{"base_url": gh.URL}}
+
+	upsert, err := srv.UpsertPullRequest(context.Background(), &semrelv1.UpsertPullRequestRequest{
+		Ctx: rc, HeadBranch: "semrel/release-main", BaseBranch: "main", Title: "chore(release): v1.4.0",
+	})
+	if err != nil {
+		t.Fatalf("UpsertPullRequest: %v", err)
+	}
+	if upsert.GetAction() != semrelv1.PullRequestAction_PULL_REQUEST_ACTION_CREATED || upsert.GetPullRequest().GetNumber() != 7 ||
+		upsert.GetPullRequest().GetUrl() != "https://github.com/owner/repo/pull/7" || upsert.GetPullRequest().GetHeadBranch() != "semrel/release-main" {
+		t.Fatalf("UpsertPullRequest = %+v", upsert)
+	}
+
+	closed, err := srv.ClosePullRequest(context.Background(), &semrelv1.ClosePullRequestRequest{
+		Ctx: rc, HeadBranch: "semrel/release-main", BaseBranch: "main",
+	})
+	if err != nil || closed.GetAction() != semrelv1.PullRequestAction_PULL_REQUEST_ACTION_NONE || closed.GetPullRequest() != nil {
+		t.Fatalf("ClosePullRequest = %+v, %v", closed, err)
+	}
+
+	_, err = srv.ClosePullRequest(context.Background(), &semrelv1.ClosePullRequestRequest{Ctx: rc, BaseBranch: "main"})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("missing head: err = %v", err)
+	}
+
+	noToken := testServer(map[string]string{"GITHUB_TOKEN": "", "SEMREL_PLUGIN_TOKEN": "", "GITHUB_REPOSITORY": "owner/repo"})
+	noToken.runPR = func(context.Context, plugin.PullRequestConfig) (pullrequest.Result, error) {
+		t.Error("runPR should not be called without a token")
+		return pullrequest.Result{}, nil
+	}
+	_, err = noToken.UpsertPullRequest(context.Background(), &semrelv1.UpsertPullRequestRequest{
+		Ctx: rc, HeadBranch: "semrel/release-main", BaseBranch: "main", Title: "t",
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "TOKEN") {
+		t.Fatalf("missing token: err = %v", err)
+	}
+}
+
 func TestGRPCRoundTrip(t *testing.T) {
 	gh := newFakeGitHub(t)
 	bin := sdktest.Build(t, ".")
-	env := map[string]string{"GITHUB_TOKEN": "token", "GITHUB_REPOSITORY": "owner/repo"}
-	p := sdktest.StartGRPC(t, bin, env)
+	// The core sets SEMREL_DRY_RUN=true in the process env as a guard against
+	// legacy plugins; the release context must win.
+	p := sdktest.StartGRPC(t, bin, map[string]string{
+		"GITHUB_TOKEN":        "token",
+		"GITHUB_REPOSITORY":   "owner/repo",
+		"SEMREL_DRY_RUN":      "true",
+		"SEMREL_PLUGIN_TOKEN": "",
+	})
 	ctx := context.Background()
 
 	info, err := p.Metadata().GetInfo(ctx, &semrelv1.GetInfoRequest{})
@@ -180,7 +233,7 @@ func TestGRPCRoundTrip(t *testing.T) {
 	if resp.GetReleaseId() != "42" || !strings.Contains(resp.GetReport().GetOutput(), "created v1.2.3") {
 		t.Fatalf("resp = %+v", resp)
 	}
-	if bodies, auth := gh.requests(); len(bodies) != 1 || auth[0] != "Bearer token" {
+	if bodies, auth := gh.requests(); len(bodies) != 1 || auth[0] != "Bearer token" || bodies[0]["body"] != "## 1.2.3\n- notes" {
 		t.Fatalf("requests = %+v auth = %v", bodies, auth)
 	}
 
@@ -193,8 +246,7 @@ func TestGRPCRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertPullRequest: %v", err)
 	}
-	if pr.GetAction() != semrelv1.PullRequestAction_PULL_REQUEST_ACTION_CREATED || pr.GetPullRequest().GetNumber() != 7 ||
-		pr.GetPullRequest().GetUrl() != "https://github.com/owner/repo/pull/7" || pr.GetPullRequest().GetHeadBranch() != "semrel/release-main" {
+	if pr.GetAction() != semrelv1.PullRequestAction_PULL_REQUEST_ACTION_CREATED || pr.GetPullRequest().GetNumber() != 7 {
 		t.Fatalf("UpsertPullRequest = %+v", pr)
 	}
 
@@ -206,27 +258,13 @@ func TestGRPCRoundTrip(t *testing.T) {
 	}
 }
 
-func TestLegacyBinary(t *testing.T) {
-	gh := newFakeGitHub(t)
+func TestRunWithoutCookie(t *testing.T) {
 	bin := sdktest.Build(t, ".")
-	res := sdktest.RunLegacy(t, bin, map[string]string{
-		"GITHUB_TOKEN":                 "token",
-		"GITHUB_REPOSITORY":            "owner/repo",
-		"SEMREL_TAG_NAME":              "v1.2.3",
-		"SEMREL_CHANGELOG":             "## 1.2.3\n- notes",
-		"SEMREL_PLUGIN_BASE_URL":       gh.URL,
-		"SEMREL_PLUGIN_COMMENT_ON_PRS": "false",
-		"SEMREL_OPERATION":             "",
-		"SEMREL_DRY_RUN":               "false",
-		"SEMREL_PLUGIN_TOKEN":          "",
-		"SEMREL_PLUGIN_ASSETS":         "",
-		"SEMREL_PLUGIN_OWNER":          "",
-		"SEMREL_PLUGIN_REPO":           "",
-	})
-	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "provider-github: created v1.2.3 for owner/repo (id=42)") {
-		t.Fatalf("legacy run = %+v", res)
+	res := sdktest.RunWithoutCookie(t, bin)
+	if res.ExitCode != sdk.ExitNoCookie || !strings.Contains(res.Stderr, "provider-github is a semrel plugin") {
+		t.Fatalf("no args = %+v", res)
 	}
-	if bodies, _ := gh.requests(); len(bodies) != 1 || bodies[0]["body"] != "## 1.2.3\n- notes" {
-		t.Fatalf("requests = %+v", bodies)
+	if res := sdktest.RunWithoutCookie(t, bin, "--version"); res.Stdout != "provider-github dev\n" {
+		t.Fatalf("--version = %+v", res)
 	}
 }
