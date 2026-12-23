@@ -15,9 +15,17 @@ import (
 
 	plugin "github.com/SemRels/provider-github/internal/plugin"
 	"github.com/SemRels/semrel-api/pullrequest"
+	"github.com/SemRels/semrel-api/sdk"
 )
 
-const pluginSchemaVersion = 1
+const (
+	pluginName          = "provider-github"
+	pluginSchemaVersion = 1
+	runTimeout          = 30 * time.Second
+)
+
+// version is set at build time via -ldflags "-X main.version=...".
+var version = "dev"
 
 // runPullRequest is replaced in tests.
 var runPullRequest = plugin.RunPullRequestOperation
@@ -97,7 +105,20 @@ func runPullRequestOperation(ctx context.Context, cfg plugin.PullRequestConfig, 
 }
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	sdk.Serve(sdk.Plugin{
+		Name:           pluginName,
+		Version:        version,
+		SchemaVersion:  pluginSchemaVersion,
+		SupportsDryRun: true,
+		Provider:       newProviderServer(),
+		Legacy:         runLegacy,
+	})
+}
+
+// runLegacy is the env-protocol entrypoint used when semrel core does not
+// speak gRPC.
+func runLegacy() int {
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	defer cancel()
-	os.Exit(run(ctx, plugin.GetenvWithGitFallback(os.Getenv), os.Stdout, os.Stderr, plugin.CreateRelease, plugin.UploadReleaseAssets))
+	return run(ctx, plugin.GetenvWithGitFallback(os.Getenv), os.Stdout, os.Stderr, plugin.CreateRelease, plugin.UploadReleaseAssets)
 }

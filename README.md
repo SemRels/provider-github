@@ -174,6 +174,16 @@ Examples:
 SEMREL_PLUGIN_ASSETS=dist/*.tar.gz,dist/*.zip,build/myapp
 ```
 
+## Protocol
+
+The plugin speaks the gRPC plugin protocol (ADR-001, hashicorp/go-plugin) with semrel cores that support it, and falls back to the environment-variable protocol for older cores. Both modes run the same release logic:
+
+- `ProviderPlugin.CreateRelease` creates the release using the request's changelog and returns `release_url`, `release_id` and the former stdout as `report.output`.
+- `UpsertPullRequest` / `ClosePullRequest` serve release-PR mode.
+- `GetLastRelease`, `GetCommitsSince` and `UploadAsset` return `Unimplemented`; assets are still uploaded by `CreateRelease` via the `assets` option.
+
+In gRPC mode, settings that are not part of the release context (for example `GITHUB_TOKEN` or `GITHUB_REPOSITORY`) are still read from the process environment.
+
 ## License
 
 Apache-2.0
