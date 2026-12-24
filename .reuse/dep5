@@ -26,6 +26,7 @@ Files: Taskfile.yml
  .pre-commit-config.yaml
  .github/renovate.json
  .semrel.yaml
+ .semrel.lock
  .github/**/*.yml
  .github/**/*.yaml
  .github/**/*.json

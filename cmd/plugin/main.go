@@ -9,18 +9,21 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
 	plugin "github.com/SemRels/provider-github/internal/plugin"
-	"github.com/SemRels/semrel-api/pullrequest"
+	"github.com/SemRels/semrel-api/sdk"
 )
 
-const pluginSchemaVersion = 1
+const (
+	pluginName          = "provider-github"
+	pluginSchemaVersion = 1
+	runTimeout          = 30 * time.Second
+)
 
-// runPullRequest is replaced in tests.
-var runPullRequest = plugin.RunPullRequestOperation
+// version is set at build time via -ldflags "-X main.version=...".
+var version = "dev"
 
 func run(
 	ctx context.Context,
@@ -31,9 +34,6 @@ func run(
 	uploadAssets func(context.Context, plugin.Config, *plugin.Release) error,
 ) int {
 	_, _ = fmt.Fprintf(stderr, "plugin_schema_version=%d\n", pluginSchemaVersion)
-	if prCfg, ok, err := plugin.PullRequestConfigFromEnv(getenv); ok {
-		return runPullRequestOperation(ctx, prCfg, err, stdout, stderr)
-	}
 	cfg, err := plugin.ConfigFromEnv(getenv)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "provider-github:", err)
@@ -74,30 +74,12 @@ func run(
 	return 0
 }
 
-// runPullRequestOperation handles SEMREL_OPERATION (release-PR mode) and
-// prints the semrel_pull_request= result line core parses.
-func runPullRequestOperation(ctx context.Context, cfg plugin.PullRequestConfig, cfgErr error, stdout, stderr io.Writer) int {
-	if cfgErr != nil {
-		_, _ = fmt.Fprintln(stderr, "provider-github:", cfgErr)
-		return 1
-	}
-	res, err := runPullRequest(ctx, cfg)
-	if err != nil {
-		_, _ = fmt.Fprintln(stderr, "provider-github:", err)
-		return 1
-	}
-	prefix := ""
-	if cfg.DryRun {
-		prefix = "[dry-run] would have "
-	}
-	_, _ = fmt.Fprintf(stderr, "provider-github: %s%s pull request %s -> %s in %s/%s %s\n",
-		prefix, res.Action, cfg.Request.Head, cfg.Request.Base, cfg.Owner, cfg.Repo, res.URL)
-	_, _ = fmt.Fprintln(stdout, pullrequest.FormatResult(res))
-	return 0
-}
-
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	os.Exit(run(ctx, plugin.GetenvWithGitFallback(os.Getenv), os.Stdout, os.Stderr, plugin.CreateRelease, plugin.UploadReleaseAssets))
+	sdk.Serve(sdk.Plugin{
+		Name:           pluginName,
+		Version:        version,
+		SchemaVersion:  pluginSchemaVersion,
+		SupportsDryRun: true,
+		Provider:       newProviderServer(),
+	})
 }
