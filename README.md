@@ -170,8 +170,7 @@ semrel plugin call semrel-plugin-provider-github --phase release --dry-run \
 ## Protocol
 
 The plugin speaks only the semrel gRPC plugin protocol (ADR-001,
-hashicorp/go-plugin) and requires a semrel core with gRPC plugin support
-([SemRels/semrel#432](https://github.com/SemRels/semrel/pull/432)). The legacy
+hashicorp/go-plugin) and requires semrel 0.33.0 or later. The legacy
 env/stdout/exit-code protocol is no longer supported. Running the binary
 directly prints a hint and exits with code 2; `--version` and `--info` print the
 plugin version and metadata.
