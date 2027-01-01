@@ -9,12 +9,9 @@
 Publishes the semrel release to GitHub Releases.
 
 This plugin is distributed as the standalone Go binary
-`semrel-plugin-provider-github`. Semrel executes the binary as a subprocess,
-provides plugin configuration through `SEMREL_PLUGIN_*` environment variables,
-provides release context through `SEMREL_*` environment variables, reads
-standard output, and treats exit code `0` as success and any non-zero exit code
-as failure. Install the binary in `~/.semrel/plugins/` or anywhere on your
-`$PATH`.
+`semrel-plugin-provider-github`. semrel starts it and talks to it over the
+semrel gRPC plugin protocol (see [Protocol](#protocol)). Install the binary in
+`~/.semrel/plugins/` or anywhere on your `$PATH`.
 
 ## Installation
 
@@ -69,10 +66,10 @@ plugins:
 
 ## Options
 
-Every option can be set as an entry under `args` in `.semrel.yaml`. semrel
-passes each entry to the plugin as the environment variable shown in the table,
-so you can also set that variable directly (for example in your CI environment)
-instead of using `args`.
+Every option can be set as an entry under `args` in `.semrel.yaml`; semrel
+passes it to the plugin in the gRPC release context. You can also set the
+environment variable shown in the table (for example as a CI secret) instead of
+using `args`. An `args` entry takes precedence over the environment variable.
 
 | Argument | Environment variable | Required | Description | Default |
 | --- | --- | --- | --- | --- |
@@ -88,15 +85,14 @@ instead of using `args`.
 | `assets` | `SEMREL_PLUGIN_ASSETS` | Optional | Comma-separated file paths or glob patterns to upload as GitHub Release assets. Each pattern must match; missing files or upload errors fail the plugin. | None |
 | `comment_on_prs` | `SEMREL_PLUGIN_COMMENT_ON_PRS` | Optional | Add an idempotent comment to pull requests included in the release. Defaults to true; set to `false` to disable. The token needs pull-request read and issue-comment write permissions. | true |
 
-## `SEMREL_*` and GitHub environment context used
+## Release context and GitHub environment used
+
+The release version, tag name, changelog and dry-run flag come from the gRPC
+release context sent by semrel (never from `SEMREL_*` process environment
+variables). The plugin additionally reads these environment variables:
 
 | Variable | Description |
 | --- | --- |
-| `SEMREL_VERSION` | Resolved release version for the current run. |
-| `SEMREL_TAG_NAME` | Git tag name semrel will create or publish. |
-| `SEMREL_NEXT_VERSION` | Next version computed by semrel for the release. |
-| `SEMREL_CHANGELOG` | Generated changelog text for the release. |
-| `SEMREL_DRY_RUN` | Whether semrel is running in dry-run mode. |
 | `GITHUB_API_URL` | Automatically used as the API base URL in GitHub Actions (including GitHub Enterprise Server) when `SEMREL_PLUGIN_BASE_URL` and `SEMREL_PLUGIN_API_URL` are not set. |
 | `GITHUB_REPOSITORY` | Fallback `owner/repo` when `SEMREL_PLUGIN_OWNER` / `SEMREL_PLUGIN_REPO` are not set. |
 | `GITHUB_TOKEN` | Fallback token when `SEMREL_PLUGIN_TOKEN` is not set. |
@@ -136,25 +132,20 @@ plugins:
 
 When semrel runs with `release_pr.enabled: true`, `semrel release-pr` asks this
 provider to maintain one rolling release pull request instead of creating a
-release. semrel sets `SEMREL_OPERATION` (`upsert-pull-request` or
-`close-pull-request`) and the `SEMREL_PR_*` variables from
-[`semrel-api/pullrequest`](https://github.com/SemRels/semrel-api/tree/main/pullrequest).
-The provider then:
+release. semrel calls the `UpsertPullRequest` or `ClosePullRequest` gRPC
+method. The provider then:
 
-- finds the open pull request for `SEMREL_PR_HEAD` → `SEMREL_PR_BASE`
+- finds the open pull request for the head → base branch
   (`GET /repos/{owner}/{repo}/pulls?head=owner:branch&base=…`);
-- creates it (`POST /pulls`, honouring `SEMREL_PR_DRAFT`), updates its title or
-  body only when they changed (`PATCH /pulls/{n}`), and adds any missing
-  `SEMREL_PR_LABELS`;
-- closes it for `close-pull-request`, after posting `SEMREL_PR_COMMENT` if one
-  is set;
-- prints
-  `semrel_pull_request={"action":"created|updated|unchanged|closed|none","number":…,"url":"…"}`
-  on stdout.
+- creates it (`POST /pulls`, honouring `draft`), updates its title or body only
+  when they changed (`PATCH /pulls/{n}`), and adds any missing labels;
+- closes it for `ClosePullRequest`, after posting the comment if one is set;
+- returns the action (`created`, `updated`, `unchanged`, `closed` or `none`) and
+  the pull request number and URL.
 
 The same `token`, `owner`, `repo`, `base_url` and TLS options apply. The token
-needs `pull-requests: write` (and `issues: write` for labels and comments). With
-`SEMREL_DRY_RUN=true` the provider only reads; without a token it reports the
+needs `pull-requests: write` (and `issues: write` for labels and comments). In a
+dry run the provider only reads; without a token it reports the
 action it would take without calling the API.
 
 ## Example behavior
@@ -164,15 +155,35 @@ as release notes, and uploads matching assets listed in `SEMREL_PLUGIN_ASSETS`.
 Each configured pattern must match at least one regular file; missing files and
 upload errors fail the plugin instead of being silently ignored. By default it
 finds pull requests associated with commits since the previous release and
-comments with a link to the new release. Set `SEMREL_PLUGIN_COMMENT_ON_PRS` to
-`false` to disable comments. Re-running the same release does not duplicate
-comments.
+comments with a link to the new release. Set `comment_on_prs` to `false` to
+disable comments. Re-running the same release does not duplicate comments.
 
-Examples:
+To try the plugin manually, run it through semrel instead of executing the
+binary directly:
 
 ```bash
-SEMREL_PLUGIN_ASSETS=dist/*.tar.gz,dist/*.zip,build/myapp
+semrel plugin call semrel-plugin-provider-github --phase release --dry-run \
+  --version 1.2.3 --tag-prefix v --changelog-file CHANGELOG.md \
+  --arg owner=SemRels --arg repo=provider-github --arg 'assets=dist/*.tar.gz'
 ```
+
+## Protocol
+
+The plugin speaks only the semrel gRPC plugin protocol (ADR-001,
+hashicorp/go-plugin) and requires semrel 0.33.0 or later. The legacy
+env/stdout/exit-code protocol is no longer supported. Running the binary
+directly prints a hint and exits with code 2; `--version` and `--info` print the
+plugin version and metadata.
+
+- `ProviderPlugin.CreateRelease` creates the release from the request's
+  changelog and returns `release_url`, `release_id` and its output as
+  `report.output`.
+- `UpsertPullRequest` / `ClosePullRequest` serve release-PR mode.
+- `GetLastRelease`, `GetCommitsSince` and `UploadAsset` return `Unimplemented`;
+  assets are uploaded by `CreateRelease` via the `assets` option.
+
+`SEMREL_PLUGIN_*` environment variables remain a valid settings source (see
+[Options](#options)).
 
 ## License
 

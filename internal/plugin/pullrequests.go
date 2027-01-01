@@ -20,39 +20,33 @@ import (
 )
 
 // PullRequestConfig is the input of a release-PR operation
-// (SEMREL_OPERATION=upsert-pull-request|close-pull-request).
+// (UpsertPullRequest / ClosePullRequest).
 type PullRequestConfig struct {
 	Config
 	Request pullrequest.Request
 }
 
-// PullRequestConfigFromEnv reads a pull-request operation from the
-// environment. ok is false when SEMREL_OPERATION is unset, i.e. the plugin
-// runs as a normal release provider.
-func PullRequestConfigFromEnv(getenv func(string) string) (cfg PullRequestConfig, ok bool, err error) {
+// PullRequestConfigFromEnv combines req with the GitHub settings read via
+// getenv (owner/repo, token, base URL, TLS, dry-run).
+func PullRequestConfigFromEnv(getenv func(string) string, req pullrequest.Request) (PullRequestConfig, error) {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
-	lookup := func(key string) (string, bool) {
-		v := getenv(key)
-		return v, v != ""
-	}
-	req, ok, err := pullrequest.RequestFromEnv(lookup)
-	if !ok || err != nil {
-		return PullRequestConfig{}, ok, err
+	if err := req.Validate(); err != nil {
+		return PullRequestConfig{Request: req}, err
 	}
 	base, err := baseConfigFromEnv(getenv)
 	if err != nil {
-		return PullRequestConfig{}, true, err
+		return PullRequestConfig{Request: req}, err
 	}
-	cfg = PullRequestConfig{Config: base, Request: req}
+	cfg := PullRequestConfig{Config: base, Request: req}
 	if cfg.Owner == "" || cfg.Repo == "" {
-		return cfg, true, errors.New("SEMREL_PLUGIN_OWNER/SEMREL_PLUGIN_REPO or GITHUB_REPOSITORY is required")
+		return cfg, errors.New("SEMREL_PLUGIN_OWNER/SEMREL_PLUGIN_REPO or GITHUB_REPOSITORY is required")
 	}
 	if !cfg.DryRun && cfg.Token == "" {
-		return cfg, true, errors.New("SEMREL_PLUGIN_TOKEN or GITHUB_TOKEN is required")
+		return cfg, errors.New("SEMREL_PLUGIN_TOKEN or GITHUB_TOKEN is required")
 	}
-	return cfg, true, nil
+	return cfg, nil
 }
 
 // RunPullRequestOperation executes cfg.Request against the GitHub REST API.

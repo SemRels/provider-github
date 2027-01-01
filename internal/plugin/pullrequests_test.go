@@ -120,12 +120,6 @@ func prEnv(baseURL string, extra map[string]string) func(string) string {
 		"GITHUB_TOKEN":           "token",
 		"GITHUB_REPOSITORY":      "owner/repo",
 		"SEMREL_PLUGIN_BASE_URL": baseURL,
-		pullrequest.EnvOperation: string(pullrequest.OperationUpsert),
-		pullrequest.EnvHead:      "semrel/release-main",
-		pullrequest.EnvBase:      "main",
-		pullrequest.EnvTitle:     "chore(release): v1.4.0",
-		pullrequest.EnvBody:      "## v1.4.0\n- feat: x",
-		pullrequest.EnvLabels:    `["release"]`,
 	}
 	for k, v := range extra {
 		values[k] = v
@@ -133,11 +127,35 @@ func prEnv(baseURL string, extra map[string]string) func(string) string {
 	return envMap(values)
 }
 
-func runPR(t *testing.T, getenv func(string) string) pullrequest.Result {
+func upsertReq(mutate func(*pullrequest.Request)) pullrequest.Request {
+	req := pullrequest.Request{
+		Operation: pullrequest.OperationUpsert,
+		Head:      "semrel/release-main",
+		Base:      "main",
+		Title:     "chore(release): v1.4.0",
+		Body:      "## v1.4.0\n- feat: x",
+		Labels:    []string{"release"},
+	}
+	if mutate != nil {
+		mutate(&req)
+	}
+	return req
+}
+
+func closeReq(comment string) pullrequest.Request {
+	return pullrequest.Request{
+		Operation: pullrequest.OperationClose,
+		Head:      "semrel/release-main",
+		Base:      "main",
+		Comment:   comment,
+	}
+}
+
+func runPR(t *testing.T, getenv func(string) string, req pullrequest.Request) pullrequest.Result {
 	t.Helper()
-	cfg, ok, err := PullRequestConfigFromEnv(getenv)
-	if !ok || err != nil {
-		t.Fatalf("PullRequestConfigFromEnv ok=%v err=%v", ok, err)
+	cfg, err := PullRequestConfigFromEnv(getenv, req)
+	if err != nil {
+		t.Fatalf("PullRequestConfigFromEnv: %v", err)
 	}
 	res, err := RunPullRequestOperation(context.Background(), cfg)
 	if err != nil {
@@ -149,7 +167,7 @@ func runPR(t *testing.T, getenv func(string) string) pullrequest.Result {
 func TestPullRequestUpsertIsIdempotent(t *testing.T) {
 	fake, srv := newFakeGitHubPulls(t)
 
-	res := runPR(t, prEnv(srv.URL, map[string]string{pullrequest.EnvDraft: "true"}))
+	res := runPR(t, prEnv(srv.URL, nil), upsertReq(func(r *pullrequest.Request) { r.Draft = true }))
 	if res.Action != pullrequest.ActionCreated || res.Number != 1 || res.URL == "" {
 		t.Fatalf("first upsert = %+v", res)
 	}
@@ -157,7 +175,7 @@ func TestPullRequestUpsertIsIdempotent(t *testing.T) {
 		t.Fatalf("created pull = %+v", fake.pulls[1])
 	}
 
-	res = runPR(t, prEnv(srv.URL, nil))
+	res = runPR(t, prEnv(srv.URL, nil), upsertReq(nil))
 	if res.Action != pullrequest.ActionUnchanged || res.Number != 1 {
 		t.Fatalf("second upsert = %+v", res)
 	}
@@ -165,9 +183,9 @@ func TestPullRequestUpsertIsIdempotent(t *testing.T) {
 		t.Fatalf("unchanged upsert must not PATCH, got %d", got)
 	}
 
-	res = runPR(t, prEnv(srv.URL, map[string]string{
-		pullrequest.EnvTitle: "chore(release): v2.0.0",
-		pullrequest.EnvBody:  "## v2.0.0",
+	res = runPR(t, prEnv(srv.URL, nil), upsertReq(func(r *pullrequest.Request) {
+		r.Title = "chore(release): v2.0.0"
+		r.Body = "## v2.0.0"
 	}))
 	if res.Action != pullrequest.ActionUpdated || res.Number != 1 {
 		t.Fatalf("third upsert = %+v", res)
@@ -182,20 +200,17 @@ func TestPullRequestUpsertIsIdempotent(t *testing.T) {
 
 func TestPullRequestCloseAndNone(t *testing.T) {
 	fake, srv := newFakeGitHubPulls(t)
-	runPR(t, prEnv(srv.URL, nil))
+	runPR(t, prEnv(srv.URL, nil), upsertReq(nil))
 
-	closeEnv := prEnv(srv.URL, map[string]string{
-		pullrequest.EnvOperation: string(pullrequest.OperationClose),
-		pullrequest.EnvComment:   "no releasable changes",
-	})
-	res := runPR(t, closeEnv)
+	closeEnv := prEnv(srv.URL, nil)
+	res := runPR(t, closeEnv, closeReq("no releasable changes"))
 	if res.Action != pullrequest.ActionClosed || res.Number != 1 || res.State != "closed" {
 		t.Fatalf("close = %+v", res)
 	}
 	if len(fake.comments) != 1 {
 		t.Fatalf("expected one close comment, got %v", fake.comments)
 	}
-	res = runPR(t, closeEnv)
+	res = runPR(t, closeEnv, closeReq("no releasable changes"))
 	if res.Action != pullrequest.ActionNone {
 		t.Fatalf("second close = %+v", res)
 	}
@@ -203,11 +218,11 @@ func TestPullRequestCloseAndNone(t *testing.T) {
 
 func TestPullRequestDryRunDoesNotWrite(t *testing.T) {
 	fake, srv := newFakeGitHubPulls(t)
-	res := runPR(t, prEnv(srv.URL, map[string]string{"SEMREL_DRY_RUN": "true"}))
+	res := runPR(t, prEnv(srv.URL, map[string]string{"SEMREL_DRY_RUN": "true"}), upsertReq(nil))
 	if res.Action != pullrequest.ActionCreated || fake.callCount("POST") != 0 {
 		t.Fatalf("dry run = %+v calls=%v", res, fake.calls)
 	}
-	res = runPR(t, prEnv(srv.URL, map[string]string{"SEMREL_DRY_RUN": "true", "GITHUB_TOKEN": ""}))
+	res = runPR(t, prEnv(srv.URL, map[string]string{"SEMREL_DRY_RUN": "true", "GITHUB_TOKEN": ""}), upsertReq(nil))
 	if res.Action != pullrequest.ActionCreated {
 		t.Fatalf("token-less dry run = %+v", res)
 	}
@@ -216,7 +231,7 @@ func TestPullRequestDryRunDoesNotWrite(t *testing.T) {
 func TestPullRequestCreateError(t *testing.T) {
 	fake, srv := newFakeGitHubPulls(t)
 	fake.failPost = true
-	cfg, _, err := PullRequestConfigFromEnv(prEnv(srv.URL, nil))
+	cfg, err := PullRequestConfigFromEnv(prEnv(srv.URL, nil), upsertReq(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,19 +241,15 @@ func TestPullRequestCreateError(t *testing.T) {
 }
 
 func TestPullRequestConfigFromEnv(t *testing.T) {
-	if _, ok, err := PullRequestConfigFromEnv(envMap(map[string]string{"GITHUB_REPOSITORY": "owner/repo"})); ok || err != nil {
-		t.Fatalf("no operation: ok=%v err=%v", ok, err)
+	_, err := PullRequestConfigFromEnv(prEnv("https://api.github.com", map[string]string{"GITHUB_TOKEN": ""}), upsertReq(nil))
+	if err == nil || !strings.Contains(err.Error(), "TOKEN") {
+		t.Fatalf("missing token: err=%v", err)
 	}
-	_, ok, err := PullRequestConfigFromEnv(prEnv("https://api.github.com", map[string]string{"GITHUB_TOKEN": ""}))
-	if !ok || err == nil || !strings.Contains(err.Error(), "TOKEN") {
-		t.Fatalf("missing token: ok=%v err=%v", ok, err)
-	}
-	_, ok, err = PullRequestConfigFromEnv(prEnv("https://api.github.com", map[string]string{pullrequest.EnvHead: ""}))
-	if !ok || err == nil {
-		t.Fatalf("missing head: ok=%v err=%v", ok, err)
+	if _, err := PullRequestConfigFromEnv(prEnv("https://api.github.com", nil), upsertReq(func(r *pullrequest.Request) { r.Head = "" })); err == nil {
+		t.Fatal("missing head: expected error")
 	}
 	// Release validation (tag name) must not apply to pull-request operations.
-	if _, ok, err := PullRequestConfigFromEnv(prEnv("https://api.github.com", nil)); !ok || err != nil {
-		t.Fatalf("valid request: ok=%v err=%v", ok, err)
+	if _, err := PullRequestConfigFromEnv(prEnv("https://api.github.com", nil), upsertReq(nil)); err != nil {
+		t.Fatalf("valid request: err=%v", err)
 	}
 }
