@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 The semrel Authors
 
 # ── build stage ────────────────────────────────────────────────────────────────
-FROM --platform=$BUILDPLATFORM ghcr.io/jdx/mise:2026.12.23-debian@sha256:dcd1fc6a2c7bf83893fc44e124544209e86879027d2b7e693b879e8369e50571 AS build
+FROM --platform=$BUILDPLATFORM ghcr.io/jdx/mise:2027.1.0-debian@sha256:2b9bb8a446256c156ca4f4a66af8e65bb3f6983c2511a16257fe3087fba95dad AS build
 
 COPY mise.toml ./
 RUN --mount=type=cache,target=/mise/cache \
